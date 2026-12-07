@@ -1,0 +1,42 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: argamassa-db
+    environment:
+      POSTGRES_DB: argamassa
+      POSTGRES_USER: argamassa
+      POSTGRES_PASSWORD: argamassa
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U argamassa -d argamassa"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./backend
+    container_name: argamassa-api
+    environment:
+      DATABASE_URL: postgresql+psycopg://argamassa:argamassa@db:5432/argamassa
+      SECRET_KEY: ${SECRET_KEY:-troque-esta-chave-antes-de-publicar}
+      SEED_TEST_STOCK: "1"
+      RESET_FORMULAS: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  app:
+    build: ./frontend
+    container_name: argamassa-web
+    ports:
+      - "8081:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
