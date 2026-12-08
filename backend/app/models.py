@@ -136,6 +136,7 @@ class Dispatch(Base):
     checked_by:Mapped[str|None]=mapped_column(String(120))
     created_by:Mapped[str|None]=mapped_column(String(80))
     notes:Mapped[str|None]=mapped_column(Text)
+    stock_deducted:Mapped[bool]=mapped_column(Boolean,default=False)
 
 class DispatchItem(Base):
     __tablename__='dispatch_items'

@@ -41,14 +41,24 @@ def item_dict(x):
 def startup():
  Base.metadata.create_all(bind=engine)
  # Additive migrations repair older installations without discarding their stock/history.
- additions={'products':{'code':'VARCHAR(60)','package_weight':'DOUBLE PRECISION','stock':'INTEGER DEFAULT 0','minimum_stock':'INTEGER DEFAULT 0','unit':"VARCHAR(20) DEFAULT 'sacos'",'active':'BOOLEAN DEFAULT TRUE'},'raw_materials':{'code':'VARCHAR(60)','brand':'VARCHAR(120)','category':"VARCHAR(60) DEFAULT 'insumo'",'current_stock':'DOUBLE PRECISION DEFAULT 0','minimum_stock':'DOUBLE PRECISION DEFAULT 0'},'productions':{'observation':'TEXT','operator':'VARCHAR(120)','shift':'VARCHAR(40)','brand_lot':'VARCHAR(120)','sand_kg':'DOUBLE PRECISION DEFAULT 0','cement_kg':'DOUBLE PRECISION DEFAULT 0','additive_kg':'DOUBLE PRECISION DEFAULT 0','loss_kg':'DOUBLE PRECISION DEFAULT 0','safety_margin_kg':'DOUBLE PRECISION DEFAULT 0','actual_weight_kg':'DOUBLE PRECISION','additive_r_kg':'DOUBLE PRECISION DEFAULT 0','additive_c_kg':'DOUBLE PRECISION DEFAULT 0','cement_brand':'VARCHAR(120)','production_hour':'VARCHAR(20)','raw_lot':'VARCHAR(120)','cellulose_kg':'DOUBLE PRECISION DEFAULT 0','resin_kg':'DOUBLE PRECISION DEFAULT 0','hydrated_lime_kg':'DOUBLE PRECISION DEFAULT 0','filler_kg':'DOUBLE PRECISION DEFAULT 0','pigment_kg':'DOUBLE PRECISION DEFAULT 0','created_by':'VARCHAR(80)','canceled_reason':'TEXT'}}
+ additions={'products':{'code':'VARCHAR(60)','package_weight':'DOUBLE PRECISION','stock':'INTEGER DEFAULT 0','minimum_stock':'INTEGER DEFAULT 0','unit':"VARCHAR(20) DEFAULT 'sacos'",'active':'BOOLEAN DEFAULT TRUE'},'raw_materials':{'code':'VARCHAR(60)','brand':'VARCHAR(120)','category':"VARCHAR(60) DEFAULT 'insumo'",'current_stock':'DOUBLE PRECISION DEFAULT 0','minimum_stock':'DOUBLE PRECISION DEFAULT 0'},'productions':{'observation':'TEXT','operator':'VARCHAR(120)','shift':'VARCHAR(40)','brand_lot':'VARCHAR(120)','sand_kg':'DOUBLE PRECISION DEFAULT 0','cement_kg':'DOUBLE PRECISION DEFAULT 0','additive_kg':'DOUBLE PRECISION DEFAULT 0','loss_kg':'DOUBLE PRECISION DEFAULT 0','safety_margin_kg':'DOUBLE PRECISION DEFAULT 0','actual_weight_kg':'DOUBLE PRECISION','additive_r_kg':'DOUBLE PRECISION DEFAULT 0','additive_c_kg':'DOUBLE PRECISION DEFAULT 0','cement_brand':'VARCHAR(120)','production_hour':'VARCHAR(20)','raw_lot':'VARCHAR(120)','cellulose_kg':'DOUBLE PRECISION DEFAULT 0','resin_kg':'DOUBLE PRECISION DEFAULT 0','hydrated_lime_kg':'DOUBLE PRECISION DEFAULT 0','filler_kg':'DOUBLE PRECISION DEFAULT 0','pigment_kg':'DOUBLE PRECISION DEFAULT 0','created_by':'VARCHAR(80)','canceled_reason':'TEXT'},'dispatches':{'stock_deducted':'BOOLEAN DEFAULT FALSE'}}
+ dispatch_stock_column_added=False
  with engine.begin() as c:
   for t,cols in additions.items():
    existing={v['name'] for v in inspect(c).get_columns(t)}
    for col,definition in cols.items():
-    if col not in existing:c.execute(text(f'ALTER TABLE {t} ADD COLUMN {col} {definition}'))
+    if col not in existing:
+     c.execute(text(f'ALTER TABLE {t} ADD COLUMN {col} {definition}'))
+     if t=='dispatches' and col=='stock_deducted':dispatch_stock_column_added=True
  db=next(get_db())
  try:
+  if dispatch_stock_column_added:
+   for dispatch_row in db.query(Dispatch).filter(Dispatch.status.in_(['solicitada','separada'])).all():
+    for dispatch_item in db.query(DispatchItem).filter_by(dispatch_id=dispatch_row.id).all():
+     product=db.get(Product,dispatch_item.product_id)
+     if product:product.stock+=dispatch_item.quantity
+    dispatch_row.stock_deducted=False
+   db.query(Dispatch).filter(Dispatch.status.in_(['carregada','finalizada'])).update({'stock_deducted':True},synchronize_session=False)
   db.execute(text("UPDATE users SET role='gestao' WHERE role='gerente'"))
   if not db.query(User).count():db.add_all([User(username='admin',password_hash=pwd.hash('123456'),role='admin'),User(username='gestao',password_hash=pwd.hash('123456'),role='gestao'),User(username='producao',password_hash=pwd.hash('123456'),role='producao')])
   # Sincronização idempotente: não usar add_all em lote aqui, porque versões
@@ -350,9 +360,9 @@ def dispatch(d:dict,u=Depends(auth),db:Session=Depends(get_db)):
   p=db.get(Product,row.get('product_id'));q=int(row.get('quantity',0))
   if not p or q<1 or p.stock<q:raise HTTPException(409,f'Estoque insuficiente para {p.name if p else "produto"}')
  num=f'ROM-{local_now():%Y%m%d}-{db.query(Dispatch).count()+1:04}'
- x=Dispatch(number=num,customer=d['customer'],vehicle_id=d.get('vehicle_id'),driver=d.get('driver'),created_by=u.username,notes=d.get('notes'));db.add(x);db.flush()
+ x=Dispatch(number=num,customer=d['customer'],vehicle_id=d.get('vehicle_id'),driver=d.get('driver'),created_by=u.username,notes=d.get('notes'),stock_deducted=False);db.add(x);db.flush()
  for row in rows:
-  p=db.get(Product,row['product_id']);q=int(row['quantity']);p.stock-=q;db.add(DispatchItem(dispatch_id=x.id,product_id=p.id,quantity=q))
+  p=db.get(Product,row['product_id']);q=int(row['quantity']);db.add(DispatchItem(dispatch_id=x.id,product_id=p.id,quantity=q))
  log(db,'dispatch',x.id,'romaneio criado',u);db.commit();return {'id':x.id,'number':num,'status':x.status}
 @app.post('/api/dispatches/{did}/status')
 def dispatch_status(did:int,d:dict,u=Depends(auth),db:Session=Depends(get_db)):
@@ -361,10 +371,19 @@ def dispatch_status(did:int,d:dict,u=Depends(auth),db:Session=Depends(get_db)):
  if x.status in ('finalizada','cancelada'):raise HTTPException(409,'Romaneio já encerrado')
  if status not in ('solicitada','separada','carregada','finalizada','cancelada'):raise HTTPException(400,'Etapa inválida')
  if status=='finalizada' and not d.get('checked_by'):raise HTTPException(400,'Informe o empilhador que conferiu')
+ if status in ('carregada','finalizada') and not x.stock_deducted:
+  items=db.query(DispatchItem).filter_by(dispatch_id=did).all()
+  for row in items:
+   product=db.get(Product,row.product_id)
+   if not product or product.stock<row.quantity:raise HTTPException(409,f'Estoque insuficiente para {product.name if product else "produto"}')
+  for row in items:db.get(Product,row.product_id).stock-=row.quantity
+  x.stock_deducted=True
  if status=='cancelada':
   reason=d.get('reason','').strip()
   if not reason:raise HTTPException(400,'Informe o motivo do cancelamento')
-  for row in db.query(DispatchItem).filter_by(dispatch_id=did):db.get(Product,row.product_id).stock+=row.quantity
+  if x.stock_deducted:
+   for row in db.query(DispatchItem).filter_by(dispatch_id=did):db.get(Product,row.product_id).stock+=row.quantity
+   x.stock_deducted=False
   log(db,'dispatch',did,'cancelado',u,reason)
  x.status=status;x.checked_by=d.get('checked_by',x.checked_by);db.commit();return {'ok':True}
 @app.get('/api/dashboard')
